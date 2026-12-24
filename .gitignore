@@ -1,0 +1,26 @@
+# NEVER commit proprietary Warcraft III client binaries or MPQ archives!
+client/
+war3_client/
+Warcraft III*/
+*.mpq
+*.MPQ
+*.w3n
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.rar
+*.7z
+*.zip
+*.tar.gz
+*.tar.xz
+*.tar.zst
+
+# Local runtime state, Wine prefixes, logs & screenshots
+.runtime/
+.wine*/
+wine-*/
+logs/
+screenshots/
+*.xwd
+config.env

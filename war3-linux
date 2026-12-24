@@ -1,0 +1,686 @@
+#!/bin/bash
+# ==============================================================================
+# Warcraft3-Linux — Open-Source Linux & Cloud-Container Runtime for War3 1.20-1.27
+# ==============================================================================
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUNTIME_HOME="${WAR3_LINUX_HOME:-$REPO_ROOT/.runtime}"
+CONFIG_FILE="$RUNTIME_HOME/config.env"
+DEFAULT_PREFIX="$RUNTIME_HOME/wineprefix"
+DEFAULT_WOW64_DIR="$RUNTIME_HOME/wine"
+DEFAULT_CLIENT_DIR="$RUNTIME_HOME/client"
+WOW64_VER="${YDWE_WOW64_VER:-11.23}"
+WOW64_URL="${YDWE_WOW64_URL:-https://github.com/Kron4ek/Wine-Builds/releases/download/${WOW64_VER}/wine-${WOW64_VER}-amd64-wow64.tar.xz}"
+
+mkdir -p "$RUNTIME_HOME"
+
+CLIENT_DIR=""
+WINE_RUNNER=""
+WINE_PREFIX="$DEFAULT_PREFIX"
+RENDERER="OpenGL"
+RES_W="1024"
+RES_H="768"
+MUTE_AUDIO="1"
+if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+fi
+[[ -n "${WAR3_CLIENT_DIR:-}" ]] && CLIENT_DIR="$WAR3_CLIENT_DIR"
+[[ -n "${WAR3_WINE_RUNNER:-}" ]] && WINE_RUNNER="$WAR3_WINE_RUNNER"
+[[ -n "${WAR3_WINE_PREFIX:-}" ]] && WINE_PREFIX="$WAR3_WINE_PREFIX"
+
+save_config() {
+    mkdir -p "$(dirname "$CONFIG_FILE")"
+    cat > "$CONFIG_FILE" <<EOF
+CLIENT_DIR=$(printf '%q' "$CLIENT_DIR")
+WINE_RUNNER=$(printf '%q' "$WINE_RUNNER")
+WINE_PREFIX=$(printf '%q' "$WINE_PREFIX")
+RENDERER=$(printf '%q' "$RENDERER")
+RES_W=$(printf '%q' "$RES_W")
+RES_H=$(printf '%q' "$RES_H")
+MUTE_AUDIO=$(printf '%q' "$MUTE_AUDIO")
+EOF
+}
+
+find_ci() {
+    local dir="$1"
+    local name="$2"
+    if [[ -e "$dir/$name" ]]; then
+        printf '%s\n' "$dir/$name"
+        return 0
+    fi
+    find "$dir" -maxdepth 1 -iname "$name" -print -quit 2>/dev/null || true
+}
+
+locate_war3_root() {
+    local base="$1"
+    if [[ -n "$(find_ci "$base" "War3.exe")" && -n "$(find_ci "$base" "war3.mpq")" ]]; then
+        (cd "$base" && pwd)
+        return 0
+    fi
+    local hit
+    hit="$(find "$base" -maxdepth 4 -iname "War3.exe" -print -quit 2>/dev/null || true)"
+    if [[ -n "$hit" ]]; then
+        local d
+        d="$(dirname "$hit")"
+        if [[ -n "$(find_ci "$d" "war3.mpq")" ]]; then
+            (cd "$d" && pwd)
+            return 0
+        fi
+    fi
+    return 1
+}
+
+detect_wine_arch() {
+    local bin="$1"
+    if [[ -z "$bin" || ! -x "$bin" ]]; then
+        echo "missing"
+        return 0
+    fi
+    local root_dir
+    root_dir="$(cd "$(dirname "$bin")/.." && pwd)"
+    if [[ ( -f "$root_dir/lib/wine/x86_64-windows/wow64cpu.dll" || -f "$root_dir/lib64/wine/x86_64-windows/wow64cpu.dll" || -f "$root_dir/lib/wine/i386-windows/wow64cpu.dll" ) && ! -d "$root_dir/lib/wine/i386-unix" ]]; then
+        echo "new-wow64-64bit"
+    elif [[ "$root_dir" == "/usr" ]] && find /usr/lib/i386-linux-gnu/wine -maxdepth 3 -name "ntdll.so" 2>/dev/null | grep "i386-unix" >/dev/null; then
+        echo "legacy-i386-multiarch"
+    elif find "$root_dir/lib" "$root_dir/lib64" -maxdepth 4 -name "ntdll.so" 2>/dev/null | grep "i386-unix" >/dev/null; then
+        echo "legacy-i386-multiarch"
+    else
+        echo "wine64-only-no-32bit"
+    fi
+}
+
+auto_pick_runner() {
+    if [[ -n "$WINE_RUNNER" && -x "$WINE_RUNNER" ]]; then
+        printf '%s\n' "$WINE_RUNNER"
+        return 0
+    fi
+    local bundled="$DEFAULT_WOW64_DIR/wine-${WOW64_VER}-amd64-wow64/bin/wine"
+    if [[ -x "$bundled" ]]; then
+        printf '%s\n' "$bundled"
+        return 0
+    fi
+    if command -v wine >/dev/null 2>&1; then
+        command -v wine
+        return 0
+    fi
+    echo ""
+}
+
+print_help() {
+    cat <<'EOF'
+Warcraft3-Linux — Open-Source Linux & Container Runtime for Warcraft III (1.20–1.27)
+
+Usage:
+  ./war3-linux <command> [options]
+
+Commands:
+  version                               Show runtime, bound client PE version & Wine mode
+  doctor [--runner <wine>]              Audit Linux OpenGL/EGL, Xvfb, CJK fonts, Wine WoW64 & client MPQs
+  import <dir_or_archive> [--copy]      Bind local War3 1.20-1.27 folder or extract .rar/.zip/.tar.* archive
+  fetch-release --repo <owner/repo>     Download 1.27a client archive from your Private GitHub Release & import
+      Options: [--tag v1.27a] [--asset <filename>] [--token-env GITHUB_TOKEN] [--out-dir <dir>] [--dry-run]
+  setup [options]                       Install Wine 11.23 New WoW64 (optional) & inject War3/WE registry patches
+      Options: [--install-wow64] [--wow64-dir <dir>] [--wineprefix <dir>] [--runner <path>]
+               [--renderer OpenGL|"Direct3D 8"] [--resolution 1024x768] [--mute|--unmute]
+  run [map.w3x|.w3m] [options]          Launch War3.exe on desktop X11 or headless Xvfb (auto-stages <54-char path)
+      Options: [--xvfb] [--opengl|--d3d] [--window|--fullscreen] [--timeout <sec>]
+               [--screenshot <out.png>] [--dry-run]
+  worldedit [map.w3x] [--xvfb]          Launch worldedit.exe under configured Wine prefix (EULA pre-suppressed)
+  bind-ydwe <path/to/YDWE-Linux>        One-click bridge binding this War3 client & Wine runtime into YDWE-Linux
+  config [show|reset]                   Inspect or reset saved runtime configuration
+EOF
+}
+
+CMD="${1:-help}"
+shift || true
+
+case "$CMD" in
+    -h|--help|help)
+        print_help
+        exit 0
+        ;;
+
+    version)
+        RUNNER="$(auto_pick_runner)"
+        ARCH="$(detect_wine_arch "$RUNNER")"
+        echo "Warcraft3-Linux Runtime v1.0.0 (x86_64 Linux & Cloud Container Edition)"
+        echo "  Config File : $CONFIG_FILE"
+        echo "  Wine Runner : ${RUNNER:-<unconfigured>} (mode=$ARCH)"
+        echo "  Wine Prefix : $WINE_PREFIX"
+        echo "  Video/Audio : ${RES_W}x${RES_H} (${RENDERER}, mute=${MUTE_AUDIO})"
+        if [[ -n "$CLIENT_DIR" && -d "$CLIENT_DIR" ]]; then
+            python3 "$REPO_ROOT/scripts/pe_mpq_inspector.py" --client-dir "$CLIENT_DIR" | sed 's/^/  /'
+        else
+            echo "  Client Path : <unbound> (bind via './war3-linux import <path>' or './war3-linux fetch-release ...')"
+        fi
+        ;;
+
+    config)
+        SUB="${1:-show}"
+        if [[ "$SUB" == "show" ]]; then
+            if [[ -f "$CONFIG_FILE" ]]; then
+                cat "$CONFIG_FILE"
+            else
+                echo "(No config.env saved yet; using defaults in $RUNTIME_HOME)"
+            fi
+        elif [[ "$SUB" == "reset" ]]; then
+            rm -f "$CONFIG_FILE"
+            echo "[config] Reset $CONFIG_FILE."
+        else
+            echo "Usage: ./war3-linux config [show|reset]" >&2
+            exit 1
+        fi
+        ;;
+
+    doctor)
+        OPT_RUNNER=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --runner) OPT_RUNNER="${2:-}"; shift 2 ;;
+                *) echo "[ERROR] Unknown doctor option: $1" >&2; exit 1 ;;
+            esac
+        done
+        [[ -n "$OPT_RUNNER" ]] && WINE_RUNNER="$OPT_RUNNER"
+        RUNNER="$(auto_pick_runner)"
+        ARCH="$(detect_wine_arch "$RUNNER")"
+
+        echo "=== Warcraft3-Linux Environment Health Check ==="
+        if [[ "$ARCH" == "new-wow64-64bit" ]]; then
+            echo "  [PASS] Wine Architecture : New WoW64 64-bit syscall mode ($RUNNER) — container seccomp safe!"
+        elif [[ "$ARCH" == "legacy-i386-multiarch" ]]; then
+            echo "  [PASS] Wine Architecture : Classic 32-bit multiarch Wine ($RUNNER)"
+        else
+            echo "  [WARN] Wine Architecture : No 32-bit PE capable Wine detected (run './war3-linux setup --install-wow64')"
+        fi
+
+        if ldconfig -p 2>/dev/null | grep "libGL.so.1 (libc6,x86-64)" >/dev/null && ldconfig -p 2>/dev/null | grep "libEGL.so.1 (libc6,x86-64)" >/dev/null; then
+            echo "  [PASS] 64-bit OpenGL/EGL : libGL.so.1 + libEGL.so.1 present"
+        else
+            echo "  [WARN] 64-bit OpenGL/EGL : Missing 64-bit libGL.so.1 or libEGL.so.1 (run 'make install-deps')"
+        fi
+
+        if command -v xvfb-run >/dev/null 2>&1 && command -v Xvfb >/dev/null 2>&1; then
+            echo "  [PASS] Headless X11 Xvfb : $(command -v xvfb-run)"
+        else
+            echo "  [WARN] Headless X11 Xvfb : xvfb-run not installed (needed only on headless servers)"
+        fi
+
+        CJK_COUNT="$(find /usr/share/fonts -type f \( -iname "*CJK*" -o -iname "*wqy*" -o -iname "*DroidSans*" \) 2>/dev/null | wc -l)"
+        if [[ "$CJK_COUNT" -gt 0 ]]; then
+            echo "  [PASS] CJK Fonts         : $CJK_COUNT font file(s) available for zhCN War3 UI"
+        else
+            echo "  [WARN] CJK Fonts         : No CJK font found under /usr/share/fonts"
+        fi
+
+        if [[ -n "$CLIENT_DIR" && -d "$CLIENT_DIR" ]]; then
+            if python3 "$REPO_ROOT/scripts/pe_mpq_inspector.py" --client-dir "$CLIENT_DIR" >/dev/null 2>&1; then
+                VER="$(python3 "$REPO_ROOT/scripts/pe_mpq_inspector.py" --client-dir "$CLIENT_DIR" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%s (%d core MPQs)" % (d["version"], d["valid_mpq_count"]))')"
+                echo "  [PASS] Warcraft III      : Bound at $CLIENT_DIR — v$VER"
+            else
+                echo "  [FAIL] Warcraft III      : Invalid client directory $CLIENT_DIR"
+            fi
+        else
+            echo "  [INFO] Warcraft III      : Not bound yet (use './war3-linux import <dir_or_archive>')"
+        fi
+        exit 0
+        ;;
+
+    import)
+        SRC=""
+        COPY_MODE="link"
+        DEST_DIR="$DEFAULT_CLIENT_DIR"
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --copy) COPY_MODE="copy"; shift ;;
+                --link) COPY_MODE="link"; shift ;;
+                --dest) DEST_DIR="${2:-}"; shift 2 ;;
+                -*) echo "[ERROR] Unknown import option: $1" >&2; exit 1 ;;
+                *) SRC="$1"; shift ;;
+            esac
+        done
+        if [[ -z "$SRC" || ! -e "$SRC" ]]; then
+            echo "[ERROR] Source path does not exist: ${SRC:-<empty>}" >&2
+            echo "Usage: ./war3-linux import </path/to/Warcraft3_dir_or_archive> [--link|--copy]" >&2
+            exit 1
+        fi
+
+        if [[ -d "$SRC" ]]; then
+            FOUND_ROOT="$(locate_war3_root "$SRC" || true)"
+            if [[ -z "$FOUND_ROOT" ]]; then
+                echo "[ERROR] Could not find War3.exe + war3.mpq inside directory: $SRC" >&2
+                exit 1
+            fi
+            if [[ "$COPY_MODE" == "copy" ]]; then
+                rm -rf "$DEST_DIR"
+                mkdir -p "$DEST_DIR"
+                cp -a "$FOUND_ROOT"/. "$DEST_DIR"/
+                CLIENT_DIR="$(cd "$DEST_DIR" && pwd)"
+            else
+                CLIENT_DIR="$FOUND_ROOT"
+            fi
+        else
+            SRC_ABS="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+            EXTRACT_TMP="$DEST_DIR.extract_$$"
+            rm -rf "$EXTRACT_TMP"
+            mkdir -p "$EXTRACT_TMP"
+            echo "[import] Extracting archive: $SRC_ABS ..."
+            case "${SRC_ABS,,}" in
+                *.rar)
+                    if command -v unar >/dev/null 2>&1; then
+                        unar -f -q -o "$EXTRACT_TMP" "$SRC_ABS"
+                    elif command -v unrar >/dev/null 2>&1; then
+                        unrar x -o+ -idq "$SRC_ABS" "$EXTRACT_TMP/"
+                    elif command -v 7z >/dev/null 2>&1; then
+                        7z x -y -o"$EXTRACT_TMP" "$SRC_ABS" >/dev/null
+                    else
+                        rm -rf "$EXTRACT_TMP"
+                        echo "[ERROR] Cannot extract .rar archive: install 'unar' or '7z' (make install-deps)." >&2
+                        exit 1
+                    fi
+                    ;;
+                *.zip)
+                    python3 -m zipfile -e "$SRC_ABS" "$EXTRACT_TMP"
+                    ;;
+                *.7z)
+                    7z x -y -o"$EXTRACT_TMP" "$SRC_ABS" >/dev/null
+                    ;;
+                *.tar.zst|*.tzst)
+                    tar --zstd -xf "$SRC_ABS" -C "$EXTRACT_TMP"
+                    ;;
+                *.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar)
+                    tar -xf "$SRC_ABS" -C "$EXTRACT_TMP"
+                    ;;
+                *)
+                    rm -rf "$EXTRACT_TMP"
+                    echo "[ERROR] Unsupported archive extension: $SRC_ABS" >&2
+                    exit 1
+                    ;;
+            esac
+            FOUND_ROOT="$(locate_war3_root "$EXTRACT_TMP" || true)"
+            if [[ -z "$FOUND_ROOT" ]]; then
+                rm -rf "$EXTRACT_TMP"
+                echo "[ERROR] Archive extracted but no War3.exe + war3.mpq found inside!" >&2
+                exit 1
+            fi
+            rm -rf "$DEST_DIR"
+            mkdir -p "$(dirname "$DEST_DIR")"
+            mv "$FOUND_ROOT" "$DEST_DIR"
+            rm -rf "$EXTRACT_TMP"
+            CLIENT_DIR="$(cd "$DEST_DIR" && pwd)"
+        fi
+
+        python3 "$REPO_ROOT/scripts/pe_mpq_inspector.py" --client-dir "$CLIENT_DIR"
+        save_config
+        echo "[import] Successfully bound Warcraft III client -> $CLIENT_DIR"
+        ;;
+
+    fetch-release)
+        GH_REPO=""
+        GH_TAG="latest"
+        GH_ASSET=""
+        TOKEN_ENV="GITHUB_TOKEN"
+        DL_DIR="$RUNTIME_HOME/downloads"
+        DRY_RUN=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --repo) GH_REPO="${2:-}"; shift 2 ;;
+                --tag) GH_TAG="${2:-}"; shift 2 ;;
+                --asset) GH_ASSET="${2:-}"; shift 2 ;;
+                --token-env) TOKEN_ENV="${2:-}"; shift 2 ;;
+                --out-dir) DL_DIR="${2:-}"; shift 2 ;;
+                --dry-run) DRY_RUN=1; shift ;;
+                *) echo "[ERROR] Unknown fetch-release option: $1" >&2; exit 1 ;;
+            esac
+        done
+        if [[ -z "$GH_REPO" || "$GH_REPO" != */* ]]; then
+            echo "Usage: ./war3-linux fetch-release --repo <owner/private-repo> [--tag v1.27a] [--asset <file>] [--token-env GITHUB_TOKEN] [--dry-run]" >&2
+            exit 1
+        fi
+        API_ENDPOINT="https://api.github.com/repos/${GH_REPO}/releases/latest"
+        [[ "$GH_TAG" != "latest" ]] && API_ENDPOINT="https://api.github.com/repos/${GH_REPO}/releases/tags/${GH_TAG}"
+
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[fetch-release] (dry-run) Target Repo  : $GH_REPO"
+            echo "[fetch-release] (dry-run) Release API  : $API_ENDPOINT"
+            echo "[fetch-release] (dry-run) Asset Filter : ${GH_ASSET:-<first archive asset (.rar/.tar.zst/.tar.gz/.zip/.7z)>}"
+            echo "[fetch-release] (dry-run) Auth Source  : gh CLI session or \$$TOKEN_ENV"
+            exit 0
+        fi
+
+        mkdir -p "$DL_DIR"
+        DL_FILE=""
+        if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+            echo "[fetch-release] Downloading release asset from $GH_REPO ($GH_TAG) via authenticated gh CLI..."
+            GH_ARGS=(release download --repo "$GH_REPO" --dir "$DL_DIR" --clobber)
+            [[ "$GH_TAG" != "latest" ]] && GH_ARGS=("release" "download" "$GH_TAG" "--repo" "$GH_REPO" "--dir" "$DL_DIR" "--clobber")
+            [[ -n "$GH_ASSET" ]] && GH_ARGS+=(--pattern "$GH_ASSET")
+            gh "${GH_ARGS[@]}"
+            DL_FILE="$(ls -1t "$DL_DIR"/* 2>/dev/null | head -n 1 || true)"
+        else
+            TOKEN_VAL="${!TOKEN_ENV:-}"
+            if [[ -z "$TOKEN_VAL" ]]; then
+                echo "[ERROR] Neither authenticated 'gh' CLI nor \$$TOKEN_ENV environment variable is set for private repo $GH_REPO." >&2
+                exit 1
+            fi
+            echo "[fetch-release] Querying GitHub Release metadata from $API_ENDPOINT ..."
+            META_JSON="$(curl -fsSL -H "Authorization: Bearer $TOKEN_VAL" -H "Accept: application/vnd.github+json" "$API_ENDPOINT")"
+            read -r ASSET_ID ASSET_NAME < <(python3 -c '
+import json, sys
+meta = json.loads(sys.argv[1])
+want = sys.argv[2]
+exts = (".rar", ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".zip", ".7z")
+for a in meta.get("assets", []):
+    nm = a.get("name", "")
+    if (want and nm == want) or (not want and nm.lower().endswith(exts)):
+        print(a["id"], nm)
+        sys.exit(0)
+sys.exit(1)
+' "$META_JSON" "$GH_ASSET") || {
+                echo "[ERROR] No matching client archive asset found in release ($GH_REPO @ $GH_TAG)!" >&2
+                exit 1
+            }
+            DL_FILE="$DL_DIR/$ASSET_NAME"
+            echo "[fetch-release] Streaming private release asset '$ASSET_NAME' (id=$ASSET_ID) -> $DL_FILE ..."
+            curl -fL --retry 3 \
+                -H "Authorization: Bearer $TOKEN_VAL" \
+                -H "Accept: application/octet-stream" \
+                "https://api.github.com/repos/${GH_REPO}/releases/assets/${ASSET_ID}" \
+                -o "$DL_FILE"
+        fi
+
+        if [[ -z "$DL_FILE" || ! -f "$DL_FILE" ]]; then
+            echo "[ERROR] Release asset download did not produce a file." >&2
+            exit 1
+        fi
+        /bin/bash "$REPO_ROOT/war3-linux" import "$DL_FILE"
+        ;;
+
+    setup)
+        INSTALL_WOW64=0
+        WOW64_DIR="$DEFAULT_WOW64_DIR"
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --install-wow64) INSTALL_WOW64=1; shift ;;
+                --wow64-dir) WOW64_DIR="${2:-}"; shift 2 ;;
+                --wineprefix|--prefix) WINE_PREFIX="${2:-}"; shift 2 ;;
+                --runner) WINE_RUNNER="${2:-}"; shift 2 ;;
+                --renderer)
+                    case "${2:-}" in
+                        opengl|OpenGL|OPENGL) RENDERER="OpenGL" ;;
+                        d3d|D3D|d3d8|D3D8|direct3d|Direct3D|"Direct3D 8") RENDERER="Direct3D 8" ;;
+                        *) echo "[ERROR] Invalid --renderer '${2:-}' (expected 'OpenGL' or 'Direct3D 8')" >&2; exit 1 ;;
+                    esac
+                    shift 2
+                    ;;
+                --resolution)
+                    if [[ "${2:-}" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+                        RES_W="${BASH_REMATCH[1]}"
+                        RES_H="${BASH_REMATCH[2]}"
+                    else
+                        echo "[ERROR] Invalid --resolution '${2:-}' (expected WxH, e.g. 1024x768)" >&2
+                        exit 1
+                    fi
+                    shift 2
+                    ;;
+                --mute) MUTE_AUDIO="1"; shift ;;
+                --unmute) MUTE_AUDIO="0"; shift ;;
+                --windowed|--window) WINDOWED="1"; shift ;;
+                --fullscreen) WINDOWED="0"; shift ;;
+                *) echo "[ERROR] Unknown setup option: $1" >&2; exit 1 ;;
+            esac
+        done
+
+        if [[ "$INSTALL_WOW64" -eq 1 ]]; then
+            mkdir -p "$WOW64_DIR"
+            WOW64_ROOT="$WOW64_DIR/wine-${WOW64_VER}-amd64-wow64"
+            if [[ ! -x "$WOW64_ROOT/bin/wine" ]]; then
+                TAR_TMP="$WOW64_DIR/wine-${WOW64_VER}-amd64-wow64.tar.xz"
+                if [[ -n "${YDWE_WOW64_TAR:-}" && -f "${YDWE_WOW64_TAR}" ]]; then
+                    cp -f "$YDWE_WOW64_TAR" "$TAR_TMP"
+                else
+                    echo "[setup] Downloading portable Wine ${WOW64_VER} New WoW64 (pure 64-bit Linux syscalls)..."
+                    curl -fL --retry 3 "$WOW64_URL" -o "$TAR_TMP"
+                fi
+                tar -xJf "$TAR_TMP" -C "$WOW64_DIR"
+                rm -f "$TAR_TMP"
+            fi
+            WINE_RUNNER="$(cd "$WOW64_ROOT" && pwd)/bin/wine"
+        fi
+
+        RUNNER="$(auto_pick_runner)"
+        if [[ -z "$RUNNER" || ! -x "$RUNNER" ]]; then
+            echo "[ERROR] No Wine runner found. Pass '--install-wow64' or '--runner /path/to/wine'." >&2
+            exit 1
+        fi
+        ARCH="$(detect_wine_arch "$RUNNER")"
+        if [[ "$ARCH" == "wine64-only-no-32bit" ]]; then
+            echo "[ERROR] '$RUNNER' is pure 64-bit without 32-bit PE/WoW64 support. Re-run with '--install-wow64'." >&2
+            exit 1
+        fi
+        WINE_RUNNER="$RUNNER"
+        mkdir -p "$WINE_PREFIX"
+        WINE_PREFIX="$(cd "$WINE_PREFIX" && pwd)"
+        SIB_WS="$(dirname "$WINE_RUNNER")/wineserver"
+        WS_BIN="wineserver"
+        [[ -x "$SIB_WS" ]] && WS_BIN="$SIB_WS"
+
+        echo "[setup] Initializing Wine prefix ($WINE_PREFIX) using $WINE_RUNNER ($ARCH)..."
+        run_reg() {
+            WINEPREFIX="$WINE_PREFIX" WINESERVER="$WS_BIN" WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG="-all" \
+            LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 \
+            "$WINE_RUNNER" reg "$@" >/dev/null 2>&1 </dev/null
+        }
+
+        WIN_CLIENT_PATH='Z:\opt\warcraft3'
+        if [[ -n "$CLIENT_DIR" && -d "$CLIENT_DIR" ]]; then
+            WIN_CLIENT_PATH="Z:${CLIENT_DIR//\//\\}"
+        fi
+
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III' /v "Allow Local Files" /t REG_DWORD /d 1 /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III' /v "InstallPath" /t REG_SZ /d "$WIN_CLIENT_PATH" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III' /v "InstallPathX" /t REG_SZ /d "$WIN_CLIENT_PATH" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Misc' /v "seenintromovie" /t REG_DWORD /d 1 /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Video' /v "reswidth" /t REG_DWORD /d "$RES_W" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Video' /v "resheight" /t REG_DWORD /d "$RES_H" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Video' /v "windowwidth" /t REG_DWORD /d "$RES_W" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Video' /v "windowheight" /t REG_DWORD /d "$RES_H" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Video' /v "cinematicbpp" /t REG_DWORD /d 32 /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Sound' /v "nomidi" /t REG_DWORD /d "$MUTE_AUDIO" /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\Warcraft III\Sound' /v "nosound" /t REG_DWORD /d "$MUTE_AUDIO" /f
+
+        run_reg add 'HKLM\System\CurrentControlSet\Control\Nls\CodePage' /v "ACP" /t REG_SZ /d "936" /f
+        run_reg add 'HKLM\System\CurrentControlSet\Control\Nls\CodePage' /v "OEMCP" /t REG_SZ /d "936" /f
+        run_reg add 'HKLM\System\CurrentControlSet\Control\Nls\CodePage' /v "MACCP" /t REG_SZ /d "10008" /f
+        run_reg add 'HKLM\System\CurrentControlSet\Control\Nls\Language' /v "InstallLanguage" /t REG_SZ /d "0804" /f
+        run_reg add 'HKLM\System\CurrentControlSet\Control\Nls\Language' /v "Default" /t REG_SZ /d "0804" /f
+        run_reg add 'HKCU\Control Panel\International' /v "Locale" /t REG_SZ /d "00000804" /f
+        run_reg add 'HKCU\Control Panel\International' /v "LocaleName" /t REG_SZ /d "zh-CN" /f
+
+        run_reg add 'HKCU\Software\Blizzard Entertainment\WorldEdit' /v "Has Been Run" /t REG_DWORD /d 1 /f
+        run_reg add 'HKCU\Software\Blizzard Entertainment\WorldEdit' /v "New Map On Startup" /t REG_DWORD /d 0 /f
+
+        FONTS_DIR="$WINE_PREFIX/drive_c/windows/Fonts"
+        mkdir -p "$FONTS_DIR"
+        if [[ -d /usr/share/fonts ]]; then
+            while IFS= read -r ff; do
+                [[ -z "$ff" ]] && continue
+                bn="$(basename "$ff")"
+                [[ ! -e "$FONTS_DIR/$bn" ]] && ln -s "$ff" "$FONTS_DIR/$bn" 2>/dev/null || true
+            done < <(find /usr/share/fonts -type f \( -iname "*CJK*" -o -iname "*wqy*" -o -iname "*DroidSansFallback*" \) 2>/dev/null | head -n 6)
+        fi
+
+        REG_CHK="$(WINEPREFIX="$WINE_PREFIX" WINESERVER="$WS_BIN" WINEDEBUG="-all" "$WINE_RUNNER" reg query 'HKCU\Software\Blizzard Entertainment\Warcraft III' /v "Allow Local Files" 2>/dev/null </dev/null || true)"
+        WINEPREFIX="$WINE_PREFIX" "$WS_BIN" -k >/dev/null 2>&1 || true
+
+        if [[ "$REG_CHK" != *"0x1"* ]]; then
+            echo "[ERROR] Registry verification failed for Allow Local Files = 0x1" >&2
+            exit 1
+        fi
+        save_config
+        echo "[setup] Wine prefix & Warcraft III 1.27a compatibility registry configured cleanly!"
+        ;;
+
+    run|worldedit)
+        IS_WE=0
+        [[ "$CMD" == "worldedit" ]] && IS_WE=1
+        MAP_FILE=""
+        USE_XVFB=0
+        [[ -z "${DISPLAY:-}" ]] && USE_XVFB=1
+        FORCE_GL=0
+        FORCE_D3D=0
+        FORCE_WIN=1
+        TIMEOUT_SEC=0
+        SCREENSHOT_OUT=""
+        DRY_RUN=0
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --xvfb) USE_XVFB=1; shift ;;
+                --opengl|-opengl) FORCE_GL=1; FORCE_D3D=0; shift ;;
+                --d3d|-d3d) FORCE_D3D=1; FORCE_GL=0; shift ;;
+                --window|-window) FORCE_WIN=1; shift ;;
+                --fullscreen|-fullscreen) FORCE_WIN=0; shift ;;
+                --timeout) TIMEOUT_SEC="${2:-0}"; shift 2 ;;
+                --screenshot) SCREENSHOT_OUT="${2:-}"; shift 2 ;;
+                --dry-run) DRY_RUN=1; shift ;;
+                -loadfile) MAP_FILE="${2:-}"; shift 2 ;;
+                -*) echo "[ERROR] Unknown $CMD option: $1" >&2; exit 1 ;;
+                *) MAP_FILE="$1"; shift ;;
+            esac
+        done
+
+        if [[ -z "$CLIENT_DIR" || ! -d "$CLIENT_DIR" ]]; then
+            echo "[ERROR] Warcraft III client is not bound yet. Run './war3-linux import <dir_or_archive>' first." >&2
+            exit 1
+        fi
+        RUNNER="$(auto_pick_runner)"
+        if [[ -z "$RUNNER" || ! -x "$RUNNER" ]]; then
+            echo "[ERROR] Wine runner is not configured. Run './war3-linux setup --install-wow64' first." >&2
+            exit 1
+        fi
+        SIB_WS="$(dirname "$RUNNER")/wineserver"
+        WS_BIN="wineserver"
+        [[ -x "$SIB_WS" ]] && WS_BIN="$SIB_WS"
+
+        if [[ "$IS_WE" -eq 1 ]]; then
+            TARGET_EXE="$(find_ci "$CLIENT_DIR" "worldedit.exe")"
+            [[ -z "$TARGET_EXE" ]] && { echo "[ERROR] worldedit.exe not found in $CLIENT_DIR" >&2; exit 1; }
+        else
+            TARGET_EXE="$(find_ci "$CLIENT_DIR" "War3.exe")"
+            [[ -z "$TARGET_EXE" ]] && { echo "[ERROR] War3.exe not found in $CLIENT_DIR" >&2; exit 1; }
+        fi
+        EXE_BASE="$(basename "$TARGET_EXE")"
+
+        WAR3_ARGS=()
+        if [[ "$IS_WE" -eq 0 ]]; then
+            [[ "$FORCE_WIN" -eq 1 ]] && WAR3_ARGS+=("-window")
+            if [[ "$FORCE_D3D" -eq 1 ]]; then
+                WAR3_ARGS+=("-d3d")
+            elif [[ "$FORCE_GL" -eq 1 || "$USE_XVFB" -eq 1 || "${RENDERER,,}" == "opengl" ]]; then
+                WAR3_ARGS+=("-opengl")
+            fi
+        fi
+
+        if [[ -n "$MAP_FILE" ]]; then
+            if [[ ! -f "$MAP_FILE" ]]; then
+                echo "[ERROR] Map file not found: $MAP_FILE" >&2
+                exit 1
+            fi
+            EXT=".${MAP_FILE##*.}"
+            STAGED_DIR="$CLIENT_DIR/Maps/Test"
+            STAGED_MAP="$STAGED_DIR/WorldEditTestMap$EXT"
+            REL_WIN='Maps\Test\WorldEditTestMap'"$EXT"
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                mkdir -p "$STAGED_DIR"
+                cp -f "$MAP_FILE" "$STAGED_MAP"
+            fi
+            WAR3_ARGS+=("-loadfile" "$REL_WIN")
+        fi
+
+        if [[ -n "$SCREENSHOT_OUT" ]]; then
+            SCREENSHOT_OUT="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$SCREENSHOT_OUT")"
+        fi
+
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[dry-run] ClientDir  : $CLIENT_DIR"
+            echo "[dry-run] Executable : $EXE_BASE ${WAR3_ARGS[*]}"
+            echo "[dry-run] WineRunner : $RUNNER (WINEPREFIX=$WINE_PREFIX)"
+            echo "[dry-run] Xvfb       : $USE_XVFB | Timeout: ${TIMEOUT_SEC}s | Screenshot: ${SCREENSHOT_OUT:-<none>}"
+            exit 0
+        fi
+
+        INNER_SCRIPT="$(mktemp /tmp/war3_launch_XXXXXX.sh)"
+        trap 'rm -f "$INNER_SCRIPT"' EXIT
+        {
+            echo "#!/bin/bash"
+            echo "cd $(printf '%q' "$CLIENT_DIR") || exit 1"
+            TARGET_LOCALE="C.UTF-8"
+            locale -a 2>/dev/null | grep -qi '^zh_CN\.utf-*8$' && TARGET_LOCALE="zh_CN.UTF-8"
+            printf 'export WINEPREFIX=%q WINESERVER=%q LANG=%q LC_ALL=%q WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG="-all"\n' "$WINE_PREFIX" "$WS_BIN" "$TARGET_LOCALE" "$TARGET_LOCALE"
+            printf '%q %q' "$RUNNER" "$EXE_BASE"
+            for a in "${WAR3_ARGS[@]}"; do
+                printf ' %q' "$a"
+            done
+            if [[ -n "$SCREENSHOT_OUT" && "$TIMEOUT_SEC" -gt 0 ]]; then
+                SNAP_WAIT=$(( TIMEOUT_SEC > 3 ? TIMEOUT_SEC - 2 : 1 ))
+                XWD_TMP="/tmp/war3_snap_$$.xwd"
+                echo " </dev/null &"
+                echo "WAR3_PID=\$!"
+                echo "sleep $SNAP_WAIT"
+                echo "if command -v xwd >/dev/null 2>&1; then"
+                echo "  xwd -root -silent -out $(printf '%q' "$XWD_TMP") 2>/dev/null && python3 $(printf '%q' "$REPO_ROOT/scripts/xwd_to_png.py") $(printf '%q' "$XWD_TMP") $(printf '%q' "$SCREENSHOT_OUT") >/dev/null 2>&1 || true"
+                echo "  rm -f $(printf '%q' "$XWD_TMP")"
+                echo "fi"
+                echo "kill \$WAR3_PID >/dev/null 2>&1 || true"
+                echo "wait \$WAR3_PID 2>/dev/null || true"
+            else
+                echo " </dev/null"
+            fi
+        } > "$INNER_SCRIPT"
+        chmod +x "$INNER_SCRIPT"
+
+        RUN_CMD=(/bin/bash "$INNER_SCRIPT")
+        if [[ "$USE_XVFB" -eq 1 ]]; then
+            RUN_CMD=(xvfb-run -a -s "-screen 0 1280x960x24 -ac +extension GLX +render -noreset" /bin/bash "$INNER_SCRIPT")
+        fi
+
+        RC=0
+        if [[ "$TIMEOUT_SEC" -gt 0 ]]; then
+            timeout -k 2s "$(( TIMEOUT_SEC + 3 ))s" "${RUN_CMD[@]}" || RC=$?
+            WINEPREFIX="$WINE_PREFIX" "$WS_BIN" -k >/dev/null 2>&1 || true
+        else
+            "${RUN_CMD[@]}" || RC=$?
+        fi
+        rm -f "$INNER_SCRIPT"
+        [[ -n "$SCREENSHOT_OUT" && -f "$SCREENSHOT_OUT" ]] && echo "[run] Captured live X11 screenshot -> $SCREENSHOT_OUT"
+        exit "$RC"
+        ;;
+
+    bind-ydwe)
+        YDWE_DIR="${1:-}"
+        if [[ -z "$YDWE_DIR" || ! -x "$YDWE_DIR/ydwe" ]]; then
+            echo "Usage: ./war3-linux bind-ydwe </path/to/YDWE-Linux>" >&2
+            exit 1
+        fi
+        if [[ -z "$CLIENT_DIR" || ! -d "$CLIENT_DIR" ]]; then
+            echo "[ERROR] Bind a Warcraft III client first via './war3-linux import <path>'." >&2
+            exit 1
+        fi
+        RUNNER="$(auto_pick_runner)"
+        "$YDWE_DIR/ydwe" config set "Linux.Warcraft3Path=$CLIENT_DIR"
+        "$YDWE_DIR/ydwe" config set "Linux.WinePrefix=$WINE_PREFIX"
+        [[ -n "$RUNNER" ]] && "$YDWE_DIR/ydwe" config set "Linux.WineRunner=$RUNNER"
+        "$YDWE_DIR/ydwe" config set "MapTest.LaunchRenderingEngine=$RENDERER"
+        "$YDWE_DIR/ydwe" config set "MapTest.LaunchWindowed=1"
+        "$YDWE_DIR/ydwe" mpq-read --mounts
+        echo "[bind-ydwe] Bound Warcraft3-Linux runtime into $YDWE_DIR!"
+        ;;
+
+    *)
+        echo "[ERROR] Unknown command: $CMD" >&2
+        print_help >&2
+        exit 1
+        ;;
+esac

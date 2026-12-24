@@ -1,0 +1,17 @@
+name: Warcraft3-Linux Runtime Verification CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  verify-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run 10-stage automated verification & zero-binary audit
+        run: make test
