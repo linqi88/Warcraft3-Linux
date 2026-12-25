@@ -46,6 +46,7 @@ echo "[3/10] Testing 'war3-linux import' on directory & .tar.gz archive..."
 /bin/bash "$W3L" import "$WORK/mock_client" --link | grep "1.27.0.52240" >/dev/null
 tar -czf "$WORK/mock_war3_127a.tar.gz" -C "$WORK" mock_client
 /bin/bash "$W3L" import "$WORK/mock_war3_127a.tar.gz" --dest "$WORK/extracted_client" | grep "4 mounted" >/dev/null
+/bin/bash "$W3L" import "$WORK/mock_war3_127a.tar.gz" --dest "$WORK/extracted_slash/" | grep "4 mounted" >/dev/null
 
 echo "[4/10] Testing 'war3-linux version' & 'config show'..."
 /bin/bash "$W3L" version | grep "1.27.0.52240" >/dev/null
@@ -55,8 +56,22 @@ echo "[5/10] Testing 'war3-linux doctor'..."
 /bin/bash "$W3L" doctor | grep "Warcraft III" >/dev/null
 
 echo "[6/10] Testing 'war3-linux fetch-release --dry-run' private GitHub Release client pull..."
-/bin/bash "$W3L" fetch-release --repo "user/Warcraft3-1.27a-Vault" --tag "v1.27a" --dry-run | grep "releases/tags/v1.27a" >/dev/null
+/bin/bash "$W3L" fetch-release --repo "user/Warcraft3-1.27a-Vault" --tag "v1.27a" --sha256 "8a18b4325c8a840aa1869550f1ec7cc26eb59021ea02091c45803db3ddf54edf" --dry-run | grep "Verify SHA256: 8a18b4325c8a" >/dev/null
 ! /bin/bash "$W3L" fetch-release --repo "invalid_repo_format" >/dev/null 2>&1
+mkdir -p "$WORK/dl_pick"
+touch "$WORK/dl_pick/_1.27.KK.rar"
+sleep 0.02
+touch "$WORK/dl_pick/SHA256SUMS_v1.27a.txt"
+PICKED_ARC="$(python3 - "$WORK/dl_pick" <<'PYPICKTEST'
+import os, sys
+d = sys.argv[1]
+exts = (".rar", ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".zip", ".7z")
+for nm in sorted(os.listdir(d), key=lambda n: os.path.getmtime(os.path.join(d, n)), reverse=True):
+    if nm.lower().endswith(exts):
+        print(nm); break
+PYPICKTEST
+)"
+[[ "$PICKED_ARC" == "_1.27.KK.rar" ]] || { echo "Expected _1.27.KK.rar, got $PICKED_ARC"; exit 1; }
 
 echo "[7/10] Testing 'war3-linux run --dry-run' (<54-char -loadfile staging & renderer flags)..."
 FAKE_WINE="$WORK/fake_wine"

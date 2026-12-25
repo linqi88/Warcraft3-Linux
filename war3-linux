@@ -240,6 +240,7 @@ case "$CMD" in
                 *) SRC="$1"; shift ;;
             esac
         done
+        [[ "$DEST_DIR" != "/" ]] && DEST_DIR="${DEST_DIR%/}"
         if [[ -z "$SRC" || ! -e "$SRC" ]]; then
             echo "[ERROR] Source path does not exist: ${SRC:-<empty>}" >&2
             echo "Usage: ./war3-linux import </path/to/Warcraft3_dir_or_archive> [--link|--copy]" >&2
@@ -262,7 +263,9 @@ case "$CMD" in
             fi
         else
             SRC_ABS="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
-            EXTRACT_TMP="$DEST_DIR.extract_$$"
+            DEST_DIR_CLEAN="${DEST_DIR%/}"
+            [[ -z "$DEST_DIR_CLEAN" ]] && DEST_DIR_CLEAN="$DEST_DIR"
+            EXTRACT_TMP="$(dirname "$DEST_DIR_CLEAN")/.$(basename "$DEST_DIR_CLEAN").extract_$$"
             rm -rf "$EXTRACT_TMP"
             mkdir -p "$EXTRACT_TMP"
             echo "[import] Extracting archive: $SRC_ABS ..."
@@ -320,6 +323,7 @@ case "$CMD" in
         GH_REPO=""
         GH_TAG="latest"
         GH_ASSET=""
+        EXPECTED_SHA256=""
         TOKEN_ENV="GITHUB_TOKEN"
         DL_DIR="$RUNTIME_HOME/downloads"
         DRY_RUN=0
@@ -328,6 +332,7 @@ case "$CMD" in
                 --repo) GH_REPO="${2:-}"; shift 2 ;;
                 --tag) GH_TAG="${2:-}"; shift 2 ;;
                 --asset) GH_ASSET="${2:-}"; shift 2 ;;
+                --sha256) EXPECTED_SHA256="${2:-}"; shift 2 ;;
                 --token-env) TOKEN_ENV="${2:-}"; shift 2 ;;
                 --out-dir) DL_DIR="${2:-}"; shift 2 ;;
                 --dry-run) DRY_RUN=1; shift ;;
@@ -335,7 +340,7 @@ case "$CMD" in
             esac
         done
         if [[ -z "$GH_REPO" || "$GH_REPO" != */* ]]; then
-            echo "Usage: ./war3-linux fetch-release --repo <owner/private-repo> [--tag v1.27a] [--asset <file>] [--token-env GITHUB_TOKEN] [--dry-run]" >&2
+            echo "Usage: ./war3-linux fetch-release --repo <owner/private-repo> [--tag v1.27a] [--asset <file>] [--sha256 <hex>] [--token-env GITHUB_TOKEN] [--dry-run]" >&2
             exit 1
         fi
         API_ENDPOINT="https://api.github.com/repos/${GH_REPO}/releases/latest"
@@ -345,21 +350,49 @@ case "$CMD" in
             echo "[fetch-release] (dry-run) Target Repo  : $GH_REPO"
             echo "[fetch-release] (dry-run) Release API  : $API_ENDPOINT"
             echo "[fetch-release] (dry-run) Asset Filter : ${GH_ASSET:-<first archive asset (.rar/.tar.zst/.tar.gz/.zip/.7z)>}"
+            [[ -n "$EXPECTED_SHA256" ]] && echo "[fetch-release] (dry-run) Verify SHA256: $EXPECTED_SHA256"
             echo "[fetch-release] (dry-run) Auth Source  : gh CLI session or \$$TOKEN_ENV"
             exit 0
         fi
 
         mkdir -p "$DL_DIR"
         DL_FILE=""
-        if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-            echo "[fetch-release] Downloading release asset from $GH_REPO ($GH_TAG) via authenticated gh CLI..."
+        TOKEN_VAL="${!TOKEN_ENV:-}"
+        pick_downloaded_archive() {
+            local dir="$1" want="$2"
+            python3 - "$dir" "$want" <<'PYPICK'
+import os, sys
+d, want = sys.argv[1], sys.argv[2]
+exts = (".rar", ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".zip", ".7z")
+entries = sorted(os.listdir(d), key=lambda n: os.path.getmtime(os.path.join(d, n)), reverse=True)
+for nm in entries:
+    fp = os.path.join(d, nm)
+    if not os.path.isfile(fp):
+        continue
+    if (want and nm == want) or (not want and nm.lower().endswith(exts)):
+        print(fp)
+        sys.exit(0)
+sys.exit(1)
+PYPICK
+        }
+
+        if command -v gh >/dev/null 2>&1 && { [[ -n "$TOKEN_VAL" ]] || gh auth status >/dev/null 2>&1; }; then
+            echo "[fetch-release] Downloading release asset from $GH_REPO ($GH_TAG) via gh CLI..."
             GH_ARGS=(release download --repo "$GH_REPO" --dir "$DL_DIR" --clobber)
             [[ "$GH_TAG" != "latest" ]] && GH_ARGS=("release" "download" "$GH_TAG" "--repo" "$GH_REPO" "--dir" "$DL_DIR" "--clobber")
-            [[ -n "$GH_ASSET" ]] && GH_ARGS+=(--pattern "$GH_ASSET")
-            gh "${GH_ARGS[@]}"
-            DL_FILE="$(ls -1t "$DL_DIR"/* 2>/dev/null | head -n 1 || true)"
-        else
-            TOKEN_VAL="${!TOKEN_ENV:-}"
+            if [[ -n "$GH_ASSET" ]]; then
+                GH_ARGS+=(--pattern "$GH_ASSET")
+            else
+                for ext in '*.rar' '*.tar.zst' '*.tzst' '*.tar.gz' '*.tgz' '*.tar.xz' '*.txz' '*.zip' '*.7z'; do
+                    GH_ARGS+=(--pattern "$ext")
+                done
+            fi
+            if env "${TOKEN_VAL:+GH_TOKEN=$TOKEN_VAL}" gh "${GH_ARGS[@]}"; then
+                DL_FILE="$(pick_downloaded_archive "$DL_DIR" "$GH_ASSET" || true)"
+            fi
+        fi
+
+        if [[ -z "$DL_FILE" || ! -f "$DL_FILE" ]]; then
             if [[ -z "$TOKEN_VAL" ]]; then
                 echo "[ERROR] Neither authenticated 'gh' CLI nor \$$TOKEN_ENV environment variable is set for private repo $GH_REPO." >&2
                 exit 1
@@ -370,7 +403,7 @@ case "$CMD" in
 import json, sys
 meta = json.loads(sys.argv[1])
 want = sys.argv[2]
-exts = (".rar", ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".zip", ".7z")
+exts = (".rar", ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".zip", ".7z")
 for a in meta.get("assets", []):
     nm = a.get("name", "")
     if (want and nm == want) or (not want and nm.lower().endswith(exts)):
@@ -393,6 +426,14 @@ sys.exit(1)
         if [[ -z "$DL_FILE" || ! -f "$DL_FILE" ]]; then
             echo "[ERROR] Release asset download did not produce a file." >&2
             exit 1
+        fi
+        if [[ -n "$EXPECTED_SHA256" ]]; then
+            ACTUAL_SHA256="$(sha256sum "$DL_FILE" | awk '{print $1}')"
+            if [[ "${ACTUAL_SHA256,,}" != "${EXPECTED_SHA256,,}" ]]; then
+                echo "[ERROR] SHA-256 mismatch for $DL_FILE: expected $EXPECTED_SHA256, got $ACTUAL_SHA256" >&2
+                exit 1
+            fi
+            echo "[fetch-release] SHA-256 verified: $ACTUAL_SHA256"
         fi
         /bin/bash "$REPO_ROOT/war3-linux" import "$DL_FILE"
         ;;
