@@ -100,9 +100,11 @@ subprocess.run(["python3", "scripts/xwd_to_png.py", str(xwd_p), str(png_p)], che
 assert png_p.exists() and png_p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 PYXWD
 
-echo "[9/10] Testing setup input validation guards..."
+echo "[9/10] Testing setup input validation & Wine WoW64 SHA-256 tamper guards..."
 ! /bin/bash "$W3L" setup --renderer vulkan >/dev/null 2>&1
 ! /bin/bash "$W3L" setup --resolution invalid >/dev/null 2>&1
+printf 'corrupted-archive' > "$WORK/bad_wine.tar.xz"
+! YDWE_WOW64_TAR="$WORK/bad_wine.tar.xz" YDWE_WOW64_SHA256="0000000000000000000000000000000000000000000000000000000000000000" /bin/bash "$W3L" setup --install-wow64 --wow64-dir "$WORK/wow64_bad" >/dev/null 2>&1
 
 echo "[10/10] Verifying zero proprietary Blizzard binaries (.mpq/.exe/.dll) are tracked in repository..."
 FOUND_BINS="$(find "$REPO_ROOT" -maxdepth 3 \( -iname "*.mpq" -o -iname "*.exe" -o -iname "*.dll" -o -iname "*.rar" \) | wc -l)"

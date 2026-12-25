@@ -12,6 +12,11 @@ DEFAULT_WOW64_DIR="$RUNTIME_HOME/wine"
 DEFAULT_CLIENT_DIR="$RUNTIME_HOME/client"
 WOW64_VER="${YDWE_WOW64_VER:-11.23}"
 WOW64_URL="${YDWE_WOW64_URL:-https://github.com/Kron4ek/Wine-Builds/releases/download/${WOW64_VER}/wine-${WOW64_VER}-amd64-wow64.tar.xz}"
+DEFAULT_WOW64_SHA256_11_23="9f5cda8a0f5f8ca0e08337fd133952ae49f0eddf9f63a6879ccec47cdfcc294d"
+WOW64_SHA256="${YDWE_WOW64_SHA256:-}"
+if [[ -z "$WOW64_SHA256" && "$WOW64_VER" == "11.23" && -z "${YDWE_WOW64_URL:-}" && -z "${YDWE_WOW64_TAR:-}" ]]; then
+    WOW64_SHA256="$DEFAULT_WOW64_SHA256_11_23"
+fi
 
 mkdir -p "$RUNTIME_HOME"
 
@@ -482,7 +487,16 @@ sys.exit(1)
                     cp -f "$YDWE_WOW64_TAR" "$TAR_TMP"
                 else
                     echo "[setup] Downloading portable Wine ${WOW64_VER} New WoW64 (pure 64-bit Linux syscalls)..."
-                    curl -fL --retry 3 "$WOW64_URL" -o "$TAR_TMP"
+                    curl -fL --retry 3 ${CURL_USER_AGENT:+-A "$CURL_USER_AGENT"} "$WOW64_URL" -o "$TAR_TMP"
+                fi
+                if [[ -n "$WOW64_SHA256" ]]; then
+                    ACTUAL_WOW64_SHA="$(sha256sum "$TAR_TMP" | awk '{print $1}')"
+                    if [[ "${ACTUAL_WOW64_SHA,,}" != "${WOW64_SHA256,,}" ]]; then
+                        rm -f "$TAR_TMP"
+                        echo "[ERROR] Wine WoW64 archive SHA-256 mismatch: expected $WOW64_SHA256, got $ACTUAL_WOW64_SHA" >&2
+                        exit 1
+                    fi
+                    echo "[setup] Verified Wine WoW64 archive SHA-256: $ACTUAL_WOW64_SHA"
                 fi
                 tar -xJf "$TAR_TMP" -C "$WOW64_DIR"
                 rm -f "$TAR_TMP"
@@ -507,10 +521,12 @@ sys.exit(1)
         WS_BIN="wineserver"
         [[ -x "$SIB_WS" ]] && WS_BIN="$SIB_WS"
 
-        echo "[setup] Initializing Wine prefix ($WINE_PREFIX) using $WINE_RUNNER ($ARCH)..."
+        SETUP_LOCALE="C.UTF-8"
+        locale -a 2>/dev/null | grep -qi '^zh_CN\.utf-*8$' && SETUP_LOCALE="zh_CN.UTF-8"
+        echo "[setup] Initializing Wine prefix ($WINE_PREFIX) using $WINE_RUNNER ($ARCH, locale=$SETUP_LOCALE)..."
         run_reg() {
             WINEPREFIX="$WINE_PREFIX" WINESERVER="$WS_BIN" WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG="-all" \
-            LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 \
+            LANG="$SETUP_LOCALE" LC_ALL="$SETUP_LOCALE" \
             "$WINE_RUNNER" reg "$@" >/dev/null 2>&1 </dev/null
         }
 
