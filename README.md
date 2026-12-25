@@ -1,6 +1,6 @@
 # Warcraft3-Linux
 
-面向 **Linux 桌面、无头云服务器与 Docker/K8s 容器**的开源《魔兽争霸 III》(1.20e–1.27b) 运行时与自动化测试启动器套件（MIT 开源协议，**零闭源游戏资产**，采用 BYOC 自带客户端一键挂载架构，原生联动 [`YDWE-Linux`](../YDWE-Linux)）。
+面向 **Linux 桌面、无头云服务器与 Docker/K8s 容器**的开源《魔兽争霸 III》(1.20e–1.27b) 运行时与自动化测试启动器套件（MIT 开源协议，**零闭源游戏资产**，采用 BYOC 自带客户端一键挂载架构，原生联动 [`YDWE-Linux`](https://github.com/linqi88/YDWE-Linux)）。
 
 ## 为什么需要 `Warcraft3-Linux`？
 
@@ -64,4 +64,4 @@ docker run --rm -v "/path/to/Warcraft III Frozen Throne:/war3-client:ro" warcraf
 
 ## 开源合规声明
 
-本仓库仅包含原创的 Linux 启动器脚本、Wine New WoW64 自动化配置、PE/MPQ 头部只读校验器、X11 截图转换器与 Docker 构建文件，遵循 **MIT License** 开源发布，**不包含任何暴雪娱乐（Blizzard Entertainment）受版权保护的可执行文件或 MPQ 游戏资产**。
+本仓库仅包含原创的 Linux 启动器脚本、Wine New WoW64 自动化配置、PE/MPQ 头部只读校验器、X11 截图转换器与 Docker 构建文件，遵循 [**MIT License**](./LICENSE) 开源发布，**不包含任何暴雪娱乐（Blizzard Entertainment）受版权保护的可执行文件、动态库或 MPQ 游戏资产**。Warcraft III 为 Blizzard Entertainment, Inc. 的商标。

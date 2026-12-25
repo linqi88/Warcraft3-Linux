@@ -19,8 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Notice: This repository contains ONLY original open-source Linux launcher,
-Wine New WoW64 automation, Xvfb headless runtime, and CI scripts. It contains
-zero Blizzard Entertainment game binaries, libraries, or MPQ assets. Warcraft III
-is a trademark of Blizzard Entertainment, Inc.
